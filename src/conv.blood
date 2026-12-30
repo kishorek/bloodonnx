@@ -83,6 +83,10 @@ pub fn conv_f32(x: Tensor, w: Tensor, bias: Tensor, spec: ConvSpec) -> Tensor fa
 }
 
 fn conv_1x1(xv: [f32], wv: [f32], bias: [f32], mut yv: [f32], n: u64, cin: u64, cout: u64, s: u64, g: u64, cin_g: u64, cout_g: u64) {
+    // Cache-blocked GEMM: a spatial tile of the input panel stays in L2 while
+    // all output channels reuse it. C tiles accumulate across K blocks in y.
+    let ntile = 256u64
+    let kblock = 128u64
     let ni = 0u64
     while ni < n {
         let gi = 0u64
@@ -90,131 +94,128 @@ fn conv_1x1(xv: [f32], wv: [f32], bias: [f32], mut yv: [f32], n: u64, cin: u64, 
             let obase = (ni * cout + gi * cout_g) * s
             let xbase = (ni * cin + gi * cin_g) * s
             let wbase = gi * cout_g * cin_g
-            let oc = 0u64
-            while oc + 4u64 <= cout_g {
-                let r0 = obase + oc * s
-                let r1 = r0 + s
-                let r2 = r1 + s
-                let r3 = r2 + s
-                let b0 = if bias.len() == 0u64 { 0.0f32 } else { bias[gi * cout_g + oc] }
-                let b1 = if bias.len() == 0u64 { 0.0f32 } else { bias[gi * cout_g + oc + 1u64] }
-                let b2 = if bias.len() == 0u64 { 0.0f32 } else { bias[gi * cout_g + oc + 2u64] }
-                let b3 = if bias.len() == 0u64 { 0.0f32 } else { bias[gi * cout_g + oc + 3u64] }
-                let w0base = wbase + (oc + 0u64) * cin_g
-                let w1base = wbase + (oc + 1u64) * cin_g
-                let w2base = wbase + (oc + 2u64) * cin_g
-                let w3base = wbase + (oc + 3u64) * cin_g
-                let j = 0u64
-                while s - j >= 16u64 {
-                    let a0 = std.simd.f32x8.splat(b0)
-                    let a1 = std.simd.f32x8.splat(b1)
-                    let a2 = std.simd.f32x8.splat(b2)
-                    let a3 = std.simd.f32x8.splat(b3)
-                    let a0h = std.simd.f32x8.splat(b0)
-                    let a1h = std.simd.f32x8.splat(b1)
-                    let a2h = std.simd.f32x8.splat(b2)
-                    let a3h = std.simd.f32x8.splat(b3)
-                    let c = 0u64
-                    while c < cin_g {
-                        let xl = std.simd.f32x8.load_slice(xv, xbase + c * s + j)
-                        let xh = std.simd.f32x8.load_slice(xv, xbase + c * s + j + 8u64)
-                        let m0 = std.simd.f32x8.splat(wv[w0base + c])
-                        let m1 = std.simd.f32x8.splat(wv[w1base + c])
-                        let m2 = std.simd.f32x8.splat(wv[w2base + c])
-                        let m3 = std.simd.f32x8.splat(wv[w3base + c])
-                        a0 = std.simd.f32x8.fma(xl, m0, a0)
-                        a1 = std.simd.f32x8.fma(xl, m1, a1)
-                        a2 = std.simd.f32x8.fma(xl, m2, a2)
-                        a3 = std.simd.f32x8.fma(xl, m3, a3)
-                        a0h = std.simd.f32x8.fma(xh, m0, a0h)
-                        a1h = std.simd.f32x8.fma(xh, m1, a1h)
-                        a2h = std.simd.f32x8.fma(xh, m2, a2h)
-                        a3h = std.simd.f32x8.fma(xh, m3, a3h)
-                        c += 1u64
+            let jc = 0u64
+            while jc < s {
+                let jend = min64(s, jc + ntile)
+                let kb = 0u64
+                while kb < cin_g {
+                    let kend = min64(cin_g, kb + kblock)
+                    let oc = 0u64
+                    while oc + 4u64 <= cout_g {
+                        let r0 = obase + oc * s
+                        let r1 = r0 + s
+                        let r2 = r1 + s
+                        let r3 = r2 + s
+                        let b0 = if bias.len() == 0u64 { 0.0f32 } else { bias[gi * cout_g + oc] }
+                        let b1 = if bias.len() == 0u64 { 0.0f32 } else { bias[gi * cout_g + oc + 1u64] }
+                        let b2 = if bias.len() == 0u64 { 0.0f32 } else { bias[gi * cout_g + oc + 2u64] }
+                        let b3 = if bias.len() == 0u64 { 0.0f32 } else { bias[gi * cout_g + oc + 3u64] }
+                        let w0base = wbase + (oc + 0u64) * cin_g
+                        let w1base = wbase + (oc + 1u64) * cin_g
+                        let w2base = wbase + (oc + 2u64) * cin_g
+                        let w3base = wbase + (oc + 3u64) * cin_g
+                        let j = jc
+                        while jend - j >= 16u64 {
+                            let a0 = if kb == 0u64 { std.simd.f32x8.splat(b0) } else { std.simd.f32x8.load_slice(yv, r0 + j) }
+                            let a1 = if kb == 0u64 { std.simd.f32x8.splat(b1) } else { std.simd.f32x8.load_slice(yv, r1 + j) }
+                            let a2 = if kb == 0u64 { std.simd.f32x8.splat(b2) } else { std.simd.f32x8.load_slice(yv, r2 + j) }
+                            let a3 = if kb == 0u64 { std.simd.f32x8.splat(b3) } else { std.simd.f32x8.load_slice(yv, r3 + j) }
+                            let a0h = if kb == 0u64 { std.simd.f32x8.splat(b0) } else { std.simd.f32x8.load_slice(yv, r0 + j + 8u64) }
+                            let a1h = if kb == 0u64 { std.simd.f32x8.splat(b1) } else { std.simd.f32x8.load_slice(yv, r1 + j + 8u64) }
+                            let a2h = if kb == 0u64 { std.simd.f32x8.splat(b2) } else { std.simd.f32x8.load_slice(yv, r2 + j + 8u64) }
+                            let a3h = if kb == 0u64 { std.simd.f32x8.splat(b3) } else { std.simd.f32x8.load_slice(yv, r3 + j + 8u64) }
+                            let c = kb
+                            while c < kend {
+                                let xl = std.simd.f32x8.load_slice(xv, xbase + c * s + j)
+                                let xh = std.simd.f32x8.load_slice(xv, xbase + c * s + j + 8u64)
+                                let m0 = std.simd.f32x8.splat(wv[w0base + c])
+                                let m1 = std.simd.f32x8.splat(wv[w1base + c])
+                                let m2 = std.simd.f32x8.splat(wv[w2base + c])
+                                let m3 = std.simd.f32x8.splat(wv[w3base + c])
+                                a0 = std.simd.f32x8.fma(xl, m0, a0)
+                                a1 = std.simd.f32x8.fma(xl, m1, a1)
+                                a2 = std.simd.f32x8.fma(xl, m2, a2)
+                                a3 = std.simd.f32x8.fma(xl, m3, a3)
+                                a0h = std.simd.f32x8.fma(xh, m0, a0h)
+                                a1h = std.simd.f32x8.fma(xh, m1, a1h)
+                                a2h = std.simd.f32x8.fma(xh, m2, a2h)
+                                a3h = std.simd.f32x8.fma(xh, m3, a3h)
+                                c += 1u64
+                            }
+                            std.simd.f32x8.store_slice(a0, mut yv, r0 + j)
+                            std.simd.f32x8.store_slice(a1, mut yv, r1 + j)
+                            std.simd.f32x8.store_slice(a2, mut yv, r2 + j)
+                            std.simd.f32x8.store_slice(a3, mut yv, r3 + j)
+                            std.simd.f32x8.store_slice(a0h, mut yv, r0 + j + 8u64)
+                            std.simd.f32x8.store_slice(a1h, mut yv, r1 + j + 8u64)
+                            std.simd.f32x8.store_slice(a2h, mut yv, r2 + j + 8u64)
+                            std.simd.f32x8.store_slice(a3h, mut yv, r3 + j + 8u64)
+                            j += 16u64
+                        }
+                        while jend - j >= 8u64 {
+                            let a0 = if kb == 0u64 { std.simd.f32x8.splat(b0) } else { std.simd.f32x8.load_slice(yv, r0 + j) }
+                            let a1 = if kb == 0u64 { std.simd.f32x8.splat(b1) } else { std.simd.f32x8.load_slice(yv, r1 + j) }
+                            let a2 = if kb == 0u64 { std.simd.f32x8.splat(b2) } else { std.simd.f32x8.load_slice(yv, r2 + j) }
+                            let a3 = if kb == 0u64 { std.simd.f32x8.splat(b3) } else { std.simd.f32x8.load_slice(yv, r3 + j) }
+                            let c = kb
+                            while c < kend {
+                                let xvv = std.simd.f32x8.load_slice(xv, xbase + c * s + j)
+                                a0 = std.simd.f32x8.fma(xvv, std.simd.f32x8.splat(wv[w0base + c]), a0)
+                                a1 = std.simd.f32x8.fma(xvv, std.simd.f32x8.splat(wv[w1base + c]), a1)
+                                a2 = std.simd.f32x8.fma(xvv, std.simd.f32x8.splat(wv[w2base + c]), a2)
+                                a3 = std.simd.f32x8.fma(xvv, std.simd.f32x8.splat(wv[w3base + c]), a3)
+                                c += 1u64
+                            }
+                            std.simd.f32x8.store_slice(a0, mut yv, r0 + j)
+                            std.simd.f32x8.store_slice(a1, mut yv, r1 + j)
+                            std.simd.f32x8.store_slice(a2, mut yv, r2 + j)
+                            std.simd.f32x8.store_slice(a3, mut yv, r3 + j)
+                            j += 8u64
+                        }
+                        while j < jend {
+                            let a0 = if kb == 0u64 { b0 } else { yv[r0 + j] }
+                            let a1 = if kb == 0u64 { b1 } else { yv[r1 + j] }
+                            let a2 = if kb == 0u64 { b2 } else { yv[r2 + j] }
+                            let a3 = if kb == 0u64 { b3 } else { yv[r3 + j] }
+                            let c = kb
+                            while c < kend {
+                                let xvv = xv[xbase + c * s + j]
+                                a0 += xvv * wv[w0base + c]
+                                a1 += xvv * wv[w1base + c]
+                                a2 += xvv * wv[w2base + c]
+                                a3 += xvv * wv[w3base + c]
+                                c += 1u64
+                            }
+                            yv[r0 + j] = a0
+                            yv[r1 + j] = a1
+                            yv[r2 + j] = a2
+                            yv[r3 + j] = a3
+                            j += 1u64
+                        }
+                        oc += 4u64
                     }
-                    std.simd.f32x8.store_slice(a0, mut yv, r0 + j)
-                    std.simd.f32x8.store_slice(a1, mut yv, r1 + j)
-                    std.simd.f32x8.store_slice(a2, mut yv, r2 + j)
-                    std.simd.f32x8.store_slice(a3, mut yv, r3 + j)
-                    std.simd.f32x8.store_slice(a0h, mut yv, r0 + j + 8u64)
-                    std.simd.f32x8.store_slice(a1h, mut yv, r1 + j + 8u64)
-                    std.simd.f32x8.store_slice(a2h, mut yv, r2 + j + 8u64)
-                    std.simd.f32x8.store_slice(a3h, mut yv, r3 + j + 8u64)
-                    j += 16u64
-                }
-                while s - j >= 8u64 {
-                    let a0 = std.simd.f32x8.splat(b0)
-                    let a1 = std.simd.f32x8.splat(b1)
-                    let a2 = std.simd.f32x8.splat(b2)
-                    let a3 = std.simd.f32x8.splat(b3)
-                    let c = 0u64
-                    while c < cin_g {
-                        let xvv = std.simd.f32x8.load_slice(xv, xbase + c * s + j)
-                        let m0 = std.simd.f32x8.splat(wv[w0base + c])
-                        let m1 = std.simd.f32x8.splat(wv[w1base + c])
-                        let m2 = std.simd.f32x8.splat(wv[w2base + c])
-                        let m3 = std.simd.f32x8.splat(wv[w3base + c])
-                        a0 = std.simd.f32x8.fma(xvv, m0, a0)
-                        a1 = std.simd.f32x8.fma(xvv, m1, a1)
-                        a2 = std.simd.f32x8.fma(xvv, m2, a2)
-                        a3 = std.simd.f32x8.fma(xvv, m3, a3)
-                        c += 1u64
+                    // Remainder output channels.
+                    let oc2 = oc
+                    while oc2 < cout_g {
+                        let r0 = obase + oc2 * s
+                        let b0 = if bias.len() == 0u64 { 0.0f32 } else { bias[gi * cout_g + oc2] }
+                        let w0base = wbase + oc2 * cin_g
+                        let j = jc
+                        while j < jend {
+                            let a0 = if kb == 0u64 { b0 } else { yv[r0 + j] }
+                            let c = kb
+                            while c < kend {
+                                a0 += xv[xbase + c * s + j] * wv[w0base + c]
+                                c += 1u64
+                            }
+                            yv[r0 + j] = a0
+                            j += 1u64
+                        }
+                        oc2 += 1u64
                     }
-                    std.simd.f32x8.store_slice(a0, mut yv, r0 + j)
-                    std.simd.f32x8.store_slice(a1, mut yv, r1 + j)
-                    std.simd.f32x8.store_slice(a2, mut yv, r2 + j)
-                    std.simd.f32x8.store_slice(a3, mut yv, r3 + j)
-                    j += 8u64
+                    kb += kblock
                 }
-                while j < s {
-                    let a0 = b0
-                    let a1 = b1
-                    let a2 = b2
-                    let a3 = b3
-                    let c = 0u64
-                    while c < cin_g {
-                        let xvv = xv[xbase + c * s + j]
-                        a0 += xvv * wv[w0base + c]
-                        a1 += xvv * wv[w1base + c]
-                        a2 += xvv * wv[w2base + c]
-                        a3 += xvv * wv[w3base + c]
-                        c += 1u64
-                    }
-                    yv[r0 + j] = a0
-                    yv[r1 + j] = a1
-                    yv[r2 + j] = a2
-                    yv[r3 + j] = a3
-                    j += 1u64
-                }
-                oc += 4u64
-            }
-            while oc < cout_g {
-                let r0 = obase + oc * s
-                let b0 = if bias.len() == 0u64 { 0.0f32 } else { bias[gi * cout_g + oc] }
-                let w0base = wbase + oc * cin_g
-                let j = 0u64
-                while s - j >= 8u64 {
-                    let a0 = std.simd.f32x8.splat(b0)
-                    let c = 0u64
-                    while c < cin_g {
-                        let xvv = std.simd.f32x8.load_slice(xv, xbase + c * s + j)
-                        a0 = std.simd.f32x8.fma(xvv, std.simd.f32x8.splat(wv[w0base + c]), a0)
-                        c += 1u64
-                    }
-                    std.simd.f32x8.store_slice(a0, mut yv, r0 + j)
-                    j += 8u64
-                }
-                while j < s {
-                    let a0 = b0
-                    let c = 0u64
-                    while c < cin_g {
-                        a0 += xv[xbase + c * s + j] * wv[w0base + c]
-                        c += 1u64
-                    }
-                    yv[r0 + j] = a0
-                    j += 1u64
-                }
-                oc += 1u64
+                jc += ntile
             }
             gi += 1u64
         }

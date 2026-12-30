@@ -18,15 +18,16 @@ inference. Same models (`PP-OCRv5_mobile_det`, `en_PP-OCRv5_mobile_rec`,
 
 | Workload | ONNX Runtime | bloodonnx | Ratio |
 | --- | ---: | ---: | ---: |
-| Detection `[1,3,608,960]` | 348 ms | 761 ms | 2.19× |
-| English rec `[1,3,48,320]` | 54 ms | 126 ms | 2.32× |
-| Tamil rec `[1,3,48,320]` | 55 ms | 130 ms | 2.38× |
-| Full Hemoglyph test page (det + grouped rec, ta+en) | 1.48 s | 4.22 s | 2.85× |
+| Detection `[1,3,608,960]` | 350 ms | 713 ms | 2.03× |
+| English rec `[1,3,48,320]` | 55 ms | 131 ms | 2.39× |
+| Tamil rec `[1,3,48,320]` | 54 ms | 133 ms | 2.46× |
+| Full Hemoglyph test page (det + grouped rec, ta+en) | 1.50 s | 3.14 s | 2.10× |
 
 Compared with the previous pure-Blood `onnxrt-blood` path on the same test page
-(26.0 s), `bloodonnx` is **6.2× faster**; detection stage alone drops from 6.99 s to
-0.79 s. The six detected boxes and the recognised text match; detection probability
-maps differ by at most `5.1e-4` (sigmoid/exp rounding) with mean error `3e-7`.
+(26.0 s), `bloodonnx` is **8.3× faster**: detection drops from 6.99 s to 0.71 s and
+recognition from 19.0 s to 2.43 s. The six detected boxes and the recognised text
+match; detection probability maps differ by at most `5.1e-4` (sigmoid/exp rounding)
+with mean error `3e-7`.
 
 ### Numerical parity (random inputs, same tensors)
 
@@ -51,9 +52,9 @@ convolution and scalar affine ops are composed); outputs stay within this tolera
     (`pre_scale`, `pre_shift`, HardSwish, `post_scale`, `post_shift`), applied in one
     pass over the output.
 - Kernels:
-  - `Conv`: 1×1 blocked GEMM-style (4 output channels × 16 columns), depthwise SIMD
-    (stride 1/2), 3×3 stride-1 im2col + GEMM per row, generic output-stationary
-    fallback for other shapes/groups.
+  - `Conv`: cache-blocked 1×1 GEMM (4 output channels × 16 columns, K/N tiling so the
+    input panel stays in L2), depthwise SIMD (stride 1/2), 3×3 stride-1 im2col + GEMM
+    per row, generic output-stationary fallback for other shapes/groups.
   - `ConvTranspose`: fast 2×2 stride-2 upsampling plus generic fallback.
   - `BatchNormalization`, `Add`/`Sub`/`Mul`/`Div` (same shape, scalar, per-channel
     `[1,C,1,1]`, last-axis vector, general broadcast), `HardSwish`, `HardSigmoid`,
@@ -138,9 +139,9 @@ Development dependencies for scripts: `numpy`, `onnxruntime`, `opencv-python-hea
   ops, FP16/BF16, complex/string tensors, or 1D/3D convolutions.
 - Conv epilogue fusion is specific to scalar affine + HardSwish chains; SE-style
   gated blocks (`Conv × HardSigmoid(Conv)`) remain separate ops.
-- Remaining speed gap to ONNX Runtime (~2–3×) is in 1×1 and 3×3 convolutions; the
-  next steps are multi-threaded output-plane parallelism, 8×/16× wider GEMM
-  microkernels, and cache-blocked im2col.
+- Remaining speed gap to ONNX Runtime (~2×) is mostly in 3×3 convolutions and
+  `ConvTranspose`; next steps are multi-threaded output-plane parallelism, wider
+  GEMM microkernels and cache-blocked im2col.
 - Integration plan: add a `bloodonnx` backend behind Hemoglyph's
   `src/infer.blood` interface so the OCR pipeline, CLI and wasm API keep the same
   model pack and output while using this runtime.
