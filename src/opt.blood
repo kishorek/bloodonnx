@@ -64,8 +64,12 @@ pub fn optimize_graph(move nodes_in: Vec<Node>, move inits_in: Vec<NamedInit>, m
     while pass < 10u64 {
         let counts: Map<str, u64> = Map.new()
         let consumer: Map<str, u64> = Map.new()
+        let producer: Map<str, u64> = Map.new()
         let n = nodes.len()
         for ni in 0..n {
+            for out in nodes[ni].outputs {
+                producer.insert(out.clone(), ni)
+            }
             for inp in nodes[ni].inputs {
                 if !inp.is_empty() {
                     let c = counts.lookup(inp) ?? 0u64
@@ -81,6 +85,97 @@ pub fn optimize_graph(move nodes_in: Vec<Node>, move inits_in: Vec<NamedInit>, m
         let i = 0u64
         while i < n {
             let orig = nodes[i].clone()
+            if orig.op == "BatchNormalization" && orig.inputs.len() >= 5u64 && orig.outputs.len() == 1u64 && !used[i] {
+                let xname = orig.inputs[0u64].clone()
+                if (counts.lookup(xname) ?? 0u64) == 1u64 {
+                    match producer.lookup(xname.clone()) {
+                        .Some(pi) => {
+                            let conv = nodes[pi].clone()
+                            if conv.op != "Conv" || conv.inputs.len() < 2u64 || conv.outputs.len() != 1u64 || skip[pi] || !conv.outputs[0u64].is_empty() && conv.outputs[0u64] != xname {
+                                // fallthrough below
+                            } else {
+                                // Fold BN into Conv weights and bias.
+                                let ok = true
+                                let eps = orig.float_attr("epsilon", 1e-5f32)
+                                let widx = const_index(inits, conv.inputs[1u64].clone())
+                                let sidx = const_index(inits, orig.inputs[1u64].clone())
+                                let bidx = const_index(inits, orig.inputs[2u64].clone())
+                                let midx = const_index(inits, orig.inputs[3u64].clone())
+                                let vidx = const_index(inits, orig.inputs[4u64].clone())
+                                if widx.is_none() || sidx.is_none() || bidx.is_none() || midx.is_none() || vidx.is_none() {
+                                    ok = false
+                                }
+                                if ok {
+                                    let wt = inits[widx ?? 0u64].tensor
+                                    let st = inits[sidx ?? 0u64].tensor
+                                    let bt = inits[bidx ?? 0u64].tensor
+                                    let mt = inits[midx ?? 0u64].tensor
+                                    let vt = inits[vidx ?? 0u64].tensor
+                                    let cout = wt.shape[0u64]
+                                    if !(wt.dtype is .F32) || !(st.dtype is .F32) || !(bt.dtype is .F32) || !(mt.dtype is .F32) || !(vt.dtype is .F32) || st.f.len() != cout || bt.f.len() != cout || mt.f.len() != cout || vt.f.len() != cout {
+                                        ok = false
+                                    }
+                                    if ok {
+                                        let per = wt.f.len() / cout
+                                        let a: Vec<f32> = Vec.with_capacity(cout)
+                                        let c = 0u64
+                                        while c < cout {
+                                            let av = st.f[c] / std.f32.sqrt(vt.f[c] + eps)
+                                            a.push(av)
+                                            c += 1u64
+                                        }
+                                        let new_w: Vec<f32> = Vec.with_capacity(wt.f.len())
+                                        let c2 = 0u64
+                                        while c2 < cout {
+                                            let av = a[c2]
+                                            let k = 0u64
+                                            while k < per { new_w.push(wt.f[c2 * per + k] * av); k += 1u64 }
+                                            c2 += 1u64
+                                        }
+                                        let old_bias: Vec<f32> = Vec.with_capacity(cout)
+                                        let has_bias = conv.inputs.len() >= 3u64 && !conv.inputs[2u64].is_empty()
+                                        if has_bias {
+                                            match const_index(inits, conv.inputs[2u64].clone()) {
+                                                .Some(obi) => {
+                                                    let obt = inits[obi].tensor
+                                                    if obt.f.len() == cout { for x in obt.f { old_bias.push(x) } } else { ok = false }
+                                                },
+                                                .None => { ok = false },
+                                            }
+                                        } else {
+                                            let z = 0u64
+                                            while z < cout { old_bias.push(0.0f32); z += 1u64 }
+                                        }
+                                        if ok {
+                                            let new_b: Vec<f32> = Vec.with_capacity(cout)
+                                            let c3 = 0u64
+                                            while c3 < cout {
+                                                new_b.push((old_bias[c3] - mt.f[c3]) * a[c3] + bt.f[c3])
+                                                c3 += 1u64
+                                            }
+                                            let wname = "__bn_w_${inits.len()}"
+                                            let bname = "__bn_b_${inits.len()}"
+                                            inits.push(NamedInit { name: wname.clone(), tensor: Tensor { dtype: .F32, shape: wt.shape.clone(), f: new_w, i: Vec.new() } })
+                                            inits.push(NamedInit { name: bname.clone(), tensor: Tensor { dtype: .F32, shape: [cout], f: new_b, i: Vec.new() } })
+                                            let cnode = conv.clone()
+                                            cnode.inputs[1u64] = wname
+                                            if cnode.inputs.len() >= 3u64 { cnode.inputs[2u64] = bname } else { cnode.inputs.push(bname) }
+                                            nodes[pi] = cnode
+                                            skip[i] = true
+                                            used[i] = true
+                                            alias.insert(orig.outputs[0u64].clone(), xname.clone())
+                                            mut_fused = true
+                                            continue
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+                used[i] = true
+            }
             if (orig.op == "Conv" || orig.op == "ConvTranspose") && orig.outputs.len() == 1u64 && !used[i] {
                 let out_name = orig.outputs[0u64].clone()
                 let cout = if orig.op == "Conv" {

@@ -105,7 +105,7 @@ def main():
             txt, conf = decode(ys[i], ta_chars)
             ta_out[(bucket, i)] = (txt, conf, batch[i:i+1])
             ref_lines.append((txt, conf, bucket, i))
-    need = [(k, v) for k, v in ta_out.items() if looks_latin(v[0]) or v[1] < 0.75]
+    need = [(k, v) for k, v in ta_out.items() if v[1] < 0.75 or (looks_latin(v[0]) and v[1] < 0.95)]
     if need:
         en_groups = {}
         for k, v in need: en_groups.setdefault(k[0], []).append((k, v[2]))
@@ -136,7 +136,7 @@ def main():
             txt, conf = decode(ys[i], ta_chars)
             bo_ta_out[(bucket, i)] = (txt, conf, batch[i:i+1])
             bo_lines.append((txt, conf, bucket, i))
-    need2 = [(k, v) for k, v in bo_ta_out.items() if looks_latin(v[0]) or v[1] < 0.75]
+    need2 = [(k, v) for k, v in bo_ta_out.items() if v[1] < 0.75 or (looks_latin(v[0]) and v[1] < 0.95)]
     if need2:
         en_groups = {}
         for k, v in need2: en_groups.setdefault(k[0], []).append((k, v[2]))

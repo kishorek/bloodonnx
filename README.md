@@ -18,24 +18,27 @@ inference. Same models (`PP-OCRv5_mobile_det`, `en_PP-OCRv5_mobile_rec`,
 
 | Workload | ONNX Runtime | bloodonnx | Ratio |
 | --- | ---: | ---: | ---: |
-| Detection `[1,3,608,960]` | 350 ms | 713 ms | 2.03× |
-| English rec `[1,3,48,320]` | 55 ms | 131 ms | 2.39× |
-| Tamil rec `[1,3,48,320]` | 54 ms | 133 ms | 2.46× |
-| Full Hemoglyph test page (det + grouped rec, ta+en) | 1.50 s | 3.14 s | 2.10× |
+| Detection `[1,3,608,960]` | 345 ms | 645 ms | 1.87× |
+| English rec `[1,3,48,320]` | 55 ms | 130 ms | 2.37× |
+| Tamil rec `[1,3,48,320]` | 55 ms | 130 ms | 2.39× |
+| Full Hemoglyph test page (det + grouped rec) | 1.10 s | 2.20 s | 2.00× |
 
 Compared with the previous pure-Blood `onnxrt-blood` path on the same test page
-(26.0 s), `bloodonnx` is **8.3× faster**: detection drops from 6.99 s to 0.71 s and
-recognition from 19.0 s to 2.43 s. The six detected boxes and the recognised text
-match; detection probability maps differ by at most `5.1e-4` (sigmoid/exp rounding)
-with mean error `3e-7`.
+(26.0 s), `bloodonnx` is **~12× faster**: detection drops from 6.99 s to 0.67 s and
+recognition from 19.0 s to 1.53 s. The page benchmark uses the Hemoglyph pipeline's
+updated fallback rule (skip the English rerun for Latin-looking lines when the Tamil
+model is already >= 0.95 confident); with the old always-rerun rule the page is 3.14 s
+(1.50 s ONNX Runtime). The six detected boxes and the recognised text match; detection
+probability maps differ by at most `5.1e-4` (sigmoid/exp rounding) with mean error
+`3e-7`.
 
 ### Numerical parity (random inputs, same tensors)
 
 | Model | max abs | mean abs |
 | --- | ---: | ---: |
 | detection | `1.38e-07` | `2.01e-08` |
-| English rec | `3.64e-06` | `6.98e-09` |
-| Tamil rec | `4.89e-06` | `5.92e-09` |
+| English rec | `2.74e-06` | `6.91e-09` |
+| Tamil rec | `4.95e-06` | `5.45e-09` |
 
 The fused Conv epilogue changes rounding slightly (bias is accumulated inside the
 convolution and scalar affine ops are composed); outputs stay within this tolerance.
@@ -47,6 +50,7 @@ convolution and scalar affine ops are composed); outputs stay within this tolera
 - `float32` tensors and `int64` shape/index tensors; dynamic batch/spatial sizes.
 - Graph optimiser:
   - Identity elimination by alias rewriting.
+  - `BatchNormalization` folded into the producing `Conv` weights and bias.
   - Constant channel-bias `Add` folded into `Conv` / `ConvTranspose` bias.
   - Scalar `Mul`/`Add`/`HardSwish` chains folded into a Conv epilogue
     (`pre_scale`, `pre_shift`, HardSwish, `post_scale`, `post_shift`), applied in one
@@ -75,7 +79,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 blood test          # 10 unit tests: parser, optimizer, kernels
 blood check
 blood lint
-blood build bloodonnx.main -o bloodonnx
+blood build bloodonnx.main --opt 3 --lto thin -o bloodonnx
 ./bloodonnx inspect /path/to/models/det.onnx
 ```
 
