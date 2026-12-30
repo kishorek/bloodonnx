@@ -1,0 +1,237 @@
+namespace bloodonnx
+
+fn cli_parse_shape(text: str) -> Vec<u64> fails { RunError } {
+    let out: Vec<u64> = Vec.new()
+    for part in text.split(",") {
+        let p = part.trim()
+        if p.len() == 0u64 { continue }
+        let v = std.num.parse_u64(p.clone()) catch {
+            std.Malformed { .. } | std.Overflow { .. } => fail rerr("bad shape dimension \"$p\""),
+        }
+        if v == 0u64 { fail rerr("shape dimensions must be positive") }
+        out.push(v)
+    }
+    if out.len() == 0u64 { fail rerr("empty shape") }
+    out
+}
+
+fn read_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { RunError } {
+    match (try std.sys.Fs.read(path)) {
+        .Ok(v) => v,
+        .Err(e) => fail rerr("cannot read \"$path\": $e"),
+    }
+}
+
+fn write_f32_file(path: str, t: Tensor) needs { std.sys.Fs } fails { RunError } {
+    let bytes: Vec<u8> = Vec.with_capacity(t.f.len() * 4u64)
+    for v in t.f {
+        let bits = v.to_bits()
+        bytes.push((bits & 0xFFu32).to_u8())
+        bytes.push(((bits >> 8u32) & 0xFFu32).to_u8())
+        bytes.push(((bits >> 16u32) & 0xFFu32).to_u8())
+        bytes.push(((bits >> 24u32) & 0xFFu32).to_u8())
+    }
+    match (try std.sys.Fs.write(path, bytes)) {
+        .Ok(_) => (),
+        .Err(e) => fail rerr("cannot write \"$path\": $e"),
+    }
+}
+
+fn cmd_run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 4u64 {
+        std.sys.Stdio.eprintln("usage: bloodonnx run MODEL.onnx SHAPE INPUT.f32 [OUTPUT.bin] [--repeat N]")
+        return 2u8
+    }
+    let model_path = args[1].clone()
+    let shape_text = args[2].clone()
+    let input_path = args[3].clone()
+    let out_path = if args.len() > 4u64 && !args[4].starts_with("--") { args[4].clone() } else { "".clone() }
+    let repeat = 1u64
+    let trace = false
+    let dump_dir = "".clone()
+    let dump_names = "".clone()
+    let profile = false
+    let i = 4u64
+    while i < args.len() {
+        if args[i] == "--repeat" && i + 1u64 < args.len() {
+            repeat = std.num.parse_u64(args[i + 1u64].clone()) ?? 1u64
+            i += 2u64
+        } else if args[i] == "--trace" {
+            trace = true
+            i += 1u64
+        } else if args[i] == "--profile" {
+            profile = true
+            i += 1u64
+        } else if args[i] == "--dump" && i + 1u64 < args.len() {
+            dump_dir = args[i + 1u64].clone()
+            i += 2u64
+        } else if args[i] == "--names" && i + 1u64 < args.len() {
+            dump_names = args[i + 1u64].clone()
+            i += 2u64
+        } else { i += 1u64 }
+    }
+    let shape = match (try cli_parse_shape(shape_text)) {
+        .Ok(s) => s,
+        .Err(e) => { std.sys.Stdio.eprintln("bloodonnx: ${e.message}"); return 2u8 },
+    }
+    let model_bytes = match (try read_file(model_path.clone())) {
+        .Ok(v) => v,
+        .Err(e) => { std.sys.Stdio.eprintln("bloodonnx: ${e.message}"); return 1u8 },
+    }
+    let t_parse0 = std.perf.now_ns()
+    let model = match (try parse_model(model_bytes.view_of())) {
+        .Ok(m) => m,
+        .Err(e) => { std.sys.Stdio.eprintln("bloodonnx: parse error: ${e.message}"); return 1u8 },
+    }
+    let t_parse1 = std.perf.now_ns()
+    let compiled = compile(model)
+    let t_compile = std.perf.now_ns()
+    let input_bytes = match (try read_file(input_path.clone())) {
+        .Ok(v) => v,
+        .Err(e) => { std.sys.Stdio.eprintln("bloodonnx: ${e.message}"); return 1u8 },
+    }
+    let n = numel(shape.view_of())
+    if input_bytes.len() != n * 4u64 {
+        let msg = "input size mismatch: got ${input_bytes.len()} bytes, need ${n * 4u64}\n"
+        std.sys.Stdio.eprintln(msg)
+        return 2u8
+    }
+    let data: Vec<f32> = Vec.with_capacity(n)
+    let k = 0u64
+    while k < n {
+        let bits = input_bytes[k * 4u64].to_u32()
+            | (input_bytes[k * 4u64 + 1u64].to_u32() << 8u32)
+            | (input_bytes[k * 4u64 + 2u64].to_u32() << 16u32)
+            | (input_bytes[k * 4u64 + 3u64].to_u32() << 24u32)
+        data.push(std.f32.from_bits(bits))
+        k += 1u64
+    }
+    let input = Tensor { dtype: .F32, shape, f: data, i: Vec.new() }
+    let input_name = compiled.inputs[0u64].clone()
+    let last: Map<str, Tensor> = Map.new()
+    let stats: Vec<OpStat> = Vec.new()
+    let run0 = std.perf.now_ns()
+    let r = repeat
+    let ok = true
+    while r > 0u64 {
+        let inputs: Map<str, Tensor> = Map.new()
+        inputs.insert(input_name.clone(), input.clone())
+        if profile {
+            match (try run_profiled(compiled, mut inputs)) {
+                .Ok(pair) => { last = pair.0; stats = pair.1 },
+                .Err(e) => { std.sys.Stdio.eprintln("bloodonnx: ${e.message}"); ok = false; break },
+            }
+        } else {
+            match (try run_trace(compiled, mut inputs, trace)) {
+                .Ok(v) => { last = v },
+                .Err(e) => { std.sys.Stdio.eprintln("bloodonnx: ${e.message}"); ok = false; break },
+            }
+        }
+        r -= 1u64
+    }
+    let run1 = std.perf.now_ns()
+    if !ok { return 1u8 }
+    let out_name = compiled.outputs[0u64].clone()
+    let output = match (try get_any(last, out_name)) {
+        .Ok(t) => t,
+        .Err(e) => { std.sys.Stdio.eprintln("bloodonnx: ${e.message}"); return 1u8 },
+    }
+    let parse_ms = ((t_parse1 - t_parse0).to_f64() / 1_000_000.0f64)
+    let compile_ms = ((t_compile - t_parse1).to_f64() / 1_000_000.0f64)
+    let run_ms = ((run1 - run0).to_f64() / 1_000_000.0f64) / repeat.to_f64()
+    let msg = "parse=${parse_ms}ms compile=${compile_ms}ms run_avg=${run_ms}ms repeat=${repeat} out_shape=${std.text.show(output.shape)} nodes=${compiled.nodes.len()}\n"
+    std.sys.Stdio.write_out(msg) ?? ()
+    if profile && stats.len() > 0u64 {
+        let totals: Map<str, u64> = Map.new()
+        let counts: Map<str, u64> = Map.new()
+        for st in stats {
+            let prev = totals.lookup(st.op) ?? 0u64
+            totals.insert(st.op.clone(), prev + st.ns)
+            let pc = counts.lookup(st.op) ?? 0u64
+            counts.insert(st.op.clone(), pc + 1u64)
+        }
+        let rows: Vec<(str, u64, u64)> = Vec.new()
+        totals.for_each { k, v =>
+            let c = counts.lookup(k) ?? 0u64
+            rows.push((k.clone(), v, c))
+        }
+        rows.sort_by { a, b => if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater } else { .Equal } }
+        std.sys.Stdio.write_out("op profile (inclusive per-op node time):\n") ?? ()
+        for row in rows {
+            let ms = row.1.to_f64() / 1_000_000.0f64
+            let line = "  ${row.0}  ${ms}ms  (${row.2} nodes)\n"
+            std.sys.Stdio.write_out(line) ?? ()
+        }
+        let nrows: Vec<(str, str, u64)> = Vec.new()
+        for st in stats {
+            nrows.push((st.node.clone(), st.op.clone(), st.ns))
+        }
+        nrows.sort_by { a, b => if a.2 > b.2 { .Less } else if a.2 < b.2 { .Greater } else { .Equal } }
+        std.sys.Stdio.write_out("slowest nodes:\n") ?? ()
+        let ni = 0u64
+        while ni < nrows.len() && ni < 12u64 {
+            let row = nrows[ni]
+            let ms = row.2.to_f64() / 1_000_000.0f64
+            let line = "  ${row.1} ${row.0}  ${ms}ms\n"
+            std.sys.Stdio.write_out(line) ?? ()
+            ni += 1u64
+        }
+    }
+    if !dump_dir.is_empty() {
+        for nm in dump_names.split(",") {
+            let name = nm.trim()
+            if name.len() == 0u64 { continue }
+            match (try get_any(last, name.clone())) {
+                .Ok(t) => {
+                    if t.dtype is .F32 {
+                        let path = "${dump_dir}/${name}.f32"
+                        write_f32_file(path, t) catch { RunError { message } => { std.sys.Stdio.eprintln(message); return 1u8 } }
+                    }
+                },
+                .Err(e) => { std.sys.Stdio.eprintln("dump $name: ${e.message}") },
+            }
+        }
+    }
+    if !out_path.is_empty() {
+        if !(output.dtype is .F32) { std.sys.Stdio.eprintln("only float32 outputs can be written"); return 1u8 }
+        write_f32_file(out_path, output) catch { RunError { message } => { std.sys.Stdio.eprintln(message); return 1u8 } }
+    }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 2u64 {
+            std.sys.Stdio.eprintln("usage: bloodonnx inspect MODEL.onnx | run MODEL.onnx SHAPE INPUT.f32 [OUT] [--repeat N]")
+            return 2u8
+        }
+        let cmd = std.text.ascii_lower_str(args[0u64])
+        if cmd == "run" { return cmd_run(args) }
+        if cmd != "inspect" {
+            std.sys.Stdio.eprintln("bloodonnx: unknown command ${args[0u64]}")
+            return 2u8
+        }
+        let bytes = match (try read_file(args[1u64].clone())) {
+            .Ok(v) => v,
+            .Err(e) => { std.sys.Stdio.eprintln("bloodonnx: ${e.message}"); return 1u8 },
+        }
+        let model = match (try parse_model(bytes.view_of())) {
+            .Ok(m) => m,
+            .Err(e) => { std.sys.Stdio.eprintln("bloodonnx: parse error: ${e.message}"); return 1u8 },
+        }
+        let compiled = compile(model)
+        let msg = "opset=${compiled.opset} nodes=${compiled.nodes.len()} inits=${compiled.inits.len()} inputs=${compiled.inputs.len()} outputs=${compiled.outputs.len()}\n"
+        std.sys.Stdio.write_out(msg) ?? ()
+        let counts: Map<str, u64> = Map.new()
+        for n in compiled.nodes {
+            let c = counts.lookup(n.op) ?? 0u64
+            counts.insert(n.op.clone(), c + 1u64)
+        }
+        counts.for_each { k, v =>
+            let line = "  ${v}  ${k}\n"
+            std.sys.Stdio.write_out(line) ?? ()
+        }
+        0u8
+    }
+}

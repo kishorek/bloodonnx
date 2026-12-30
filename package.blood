@@ -1,0 +1,5 @@
+Package {
+    name: "bloodonnx"
+    version: "0.1.0"
+    entry: "bloodonnx.main"
+}

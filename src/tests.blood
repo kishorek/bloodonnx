@@ -1,0 +1,168 @@
+namespace bloodonnx
+
+fn tf32(shape: [u64], data: [f32]) -> Tensor {
+    let s: Vec<u64> = Vec.new()
+    for d in shape { s.push(d) }
+    let v: Vec<f32> = Vec.new()
+    for x in data { v.push(x) }
+    Tensor { dtype: .F32, shape: s, f: v, i: Vec.new() }
+}
+
+fn ti64(shape: [u64], data: [i64]) -> Tensor {
+    let s: Vec<u64> = Vec.new()
+    for d in shape { s.push(d) }
+    let v: Vec<i64> = Vec.new()
+    for x in data { v.push(x) }
+    Tensor { dtype: .I64, shape: s, f: Vec.new(), i: v }
+}
+
+fn tiny_model_bytes() -> Vec<u8> {
+    let v: Vec<u8> = Vec.new()
+    for b in [
+        8u8, 10u8, 18u8, 14u8, 98u8, 108u8, 111u8, 111u8, 100u8, 111u8, 110u8, 110u8, 120u8, 45u8, 116u8, 101u8, 115u8, 116u8,
+        58u8, 118u8, 10u8, 21u8, 10u8, 1u8, 120u8, 10u8, 1u8, 98u8, 18u8, 1u8, 97u8, 26u8, 5u8, 65u8, 100u8, 100u8, 46u8, 48u8,
+        34u8, 3u8, 65u8, 100u8, 100u8, 10u8, 22u8, 10u8, 1u8, 97u8, 18u8, 1u8, 121u8, 26u8, 4u8, 73u8, 100u8, 46u8, 48u8, 34u8,
+        8u8, 73u8, 100u8, 101u8, 110u8, 116u8, 105u8, 116u8, 121u8, 18u8, 4u8, 116u8, 105u8, 110u8, 121u8, 42u8, 21u8, 8u8, 3u8,
+        16u8, 1u8, 66u8, 1u8, 98u8, 74u8, 12u8, 0u8, 0u8, 128u8, 63u8, 0u8, 0u8, 0u8, 64u8, 0u8, 0u8, 64u8, 64u8, 90u8, 19u8,
+        10u8, 1u8, 120u8, 18u8, 14u8, 10u8, 12u8, 8u8, 1u8, 18u8, 8u8, 10u8, 2u8, 8u8, 1u8, 10u8, 2u8, 8u8, 3u8, 98u8, 19u8,
+        10u8, 1u8, 121u8, 18u8, 14u8, 10u8, 12u8, 8u8, 1u8, 18u8, 8u8, 10u8, 2u8, 8u8, 1u8, 10u8, 2u8, 8u8, 3u8, 66u8, 4u8,
+        10u8, 0u8, 16u8, 14u8,
+    ] { v.push(b) }
+    v
+}
+
+test "parse, optimise and run a tiny ONNX graph" {
+    let data = tiny_model_bytes()
+    let m = parse_model(data.view_of())?
+    assert m.opset == 14i64
+    assert m.graph.nodes.len() == 2u64
+    assert m.graph.inits.len() == 1u64
+    let c = compile(m)
+    assert c.nodes.len() == 1u64
+    assert c.inputs[0u64] == "x" && c.outputs[0u64] == "a"
+    let ins: Map<str, Tensor> = Map.new()
+    ins.insert("x".clone(), tf32([1u64, 3u64], [1.0f32, 1.0f32, 1.0f32]))
+    let out = run(c, mut ins)?
+    let y = get_any(out, "a")?
+    assert y.f[0u64] == 2.0f32 && y.f[1u64] == 3.0f32 && y.f[2u64] == 4.0f32
+}
+
+test "elementwise same shape, scalar and channel broadcast" {
+    let a = tf32([1u64, 2u64, 1u64, 2u64], [1.0f32, 2.0f32, 3.0f32, 4.0f32])
+    let b = tf32([1u64, 2u64, 1u64, 2u64], [10.0f32, 20.0f32, 30.0f32, 40.0f32])
+    let s = binary_f32(OP_ADD, a, b)?
+    assert s.f[0u64] == 11.0f32 && s.f[3u64] == 44.0f32
+    let sc = tf32([1u64], [2.0f32])
+    let m = binary_f32(OP_MUL, a, sc)?
+    assert m.f[0u64] == 2.0f32 && m.f[3u64] == 8.0f32
+    let ch = tf32([1u64, 2u64, 1u64, 1u64], [100.0f32, 200.0f32])
+    let ca = binary_f32(OP_ADD, a, ch)?
+    assert ca.f[0u64] == 101.0f32 && ca.f[2u64] == 203.0f32
+    let cm = binary_f32(OP_MUL, a, ch)?
+    assert cm.f[1u64] == 200.0f32 && cm.f[2u64] == 600.0f32
+}
+
+test "unary activations" {
+    let x = tf32([1u64, 4u64], [-3.0f32, 0.0f32, 1.5f32, 6.0f32])
+    let r = relu_f32(x)
+    assert r.f[0u64] == 0.0f32 && r.f[2u64] == 1.5f32
+    let hs = hard_sigmoid_f32(x, 0.2f32, 0.5f32)
+    assert hs.f[0u64] == 0.0f32
+    assert hs.f[3u64] == 1.0f32
+    let sw = hard_swish_f32(tf32([1u64, 3u64], [-6.0f32, 0.0f32, 3.0f32]))
+    assert sw.f[0u64] == 0.0f32 && sw.f[1u64] == 0.0f32 && abs_f32(sw.f[2u64] - 3.0f32) < 0.0001f32
+    let sq = sqrt_f32(tf32([1u64, 2u64], [4.0f32, 9.0f32]))
+    assert sq.f[0u64] == 2.0f32 && sq.f[1u64] == 3.0f32
+    let pw = pow_f32_tensor(tf32([1u64, 2u64], [2.0f32, 3.0f32]), tf32([1u64], [2.0f32]))?
+    assert pw.f[0u64] == 4.0f32 && pw.f[1u64] == 9.0f32
+}
+
+fn abs_f32(v: f32) -> f32 { if v < 0.0f32 { 0.0f32 - v } else { v } }
+
+test "conv 1x1 and bias" {
+    let x = tf32([1u64, 2u64, 2u64, 2u64], [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32, 7.0f32, 8.0f32])
+    let w = tf32([2u64, 2u64, 1u64, 1u64], [1.0f32, 0.0f32, 0.0f32, 1.0f32])
+    let b = tf32([2u64], [10.0f32, 20.0f32])
+    let y = conv_f32(x, w, b, ConvSpec.default())?
+    assert y.shape.len() == 4u64 && y.shape[1u64] == 2u64
+    assert y.f[0u64] == 11.0f32 && y.f[3u64] == 14.0f32
+    assert y.f[4u64] == 25.0f32 && y.f[7u64] == 28.0f32
+}
+
+test "conv 3x3, depthwise and conv transpose 2x2" {
+    let x = tf32([1u64, 1u64, 3u64, 3u64], [1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32])
+    let w = tf32([1u64, 1u64, 3u64, 3u64], [1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32])
+    let y = conv_f32(x, w, empty_tensor(), ConvSpec.default())?
+    assert y.shape[2u64] == 1u64 && y.f[0u64] == 9.0f32
+    let wd = tf32([1u64, 1u64, 3u64, 3u64], [0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    let yd = conv_f32(x, wd, empty_tensor(), ConvSpec { group: 1u64, ..ConvSpec.default() })?
+    assert yd.f[0u64] == 1.0f32
+    let xt = tf32([1u64, 1u64, 2u64, 2u64], [1.0f32, 2.0f32, 3.0f32, 4.0f32])
+    let wt = tf32([1u64, 1u64, 2u64, 2u64], [1.0f32, 1.0f32, 1.0f32, 10.0f32])
+    let yt = conv_transpose_f32(xt, wt, empty_tensor(), ConvSpec { sh: 2u64, sw: 2u64, ..ConvSpec.default() })?
+    assert yt.shape[2u64] == 4u64 && yt.shape[3u64] == 4u64
+    assert yt.f[0u64] == 1.0f32 && yt.f[1u64] == 1.0f32 && yt.f[3u64] == 2.0f32 && yt.f[5u64] == 10.0f32
+}
+
+test "batched matmul with broadcast" {
+    let a = tf32([2u64, 2u64, 2u64], [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32, 7.0f32, 8.0f32])
+    let b = tf32([2u64, 2u64], [1.0f32, 0.0f32, 0.0f32, 1.0f32])
+    let y = matmul_f32(a, b)?
+    assert y.shape.len() == 3u64 && y.shape[0u64] == 2u64
+    assert y.f[0u64] == 1.0f32 && y.f[3u64] == 4.0f32 && y.f[4u64] == 5.0f32 && y.f[7u64] == 8.0f32
+    let c = tf32([2u64, 2u64], [2.0f32, 1.0f32, 1.0f32, 2.0f32])
+    let z = matmul_f32(a, c)?
+    assert z.f[0u64] == 4.0f32 && z.f[1u64] == 5.0f32 && z.f[3u64] == 11.0f32
+}
+
+test "transpose, reshape, squeeze and unsqueeze" {
+    let x = tf32([2u64, 3u64], [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32])
+    let t = transpose_f32(x, [1u64, 0u64])?
+    assert t.shape[0u64] == 3u64 && t.shape[1u64] == 2u64
+    assert t.f[0u64] == 1.0f32 && t.f[1u64] == 4.0f32 && t.f[2u64] == 2.0f32
+    let r = reshape_tensor(t, [3i64, 2i64], false)?
+    assert r.shape[0u64] == 3u64 && r.f[5u64] == 6.0f32
+    let u = unsqueeze_tensor(x, [0i64])?
+    assert u.shape.len() == 3u64 && u.shape[0u64] == 1u64
+    let s = squeeze_tensor(u, [0i64])?
+    assert s.shape.len() == 2u64 && s.f[5u64] == 6.0f32
+}
+
+test "slice and concat integer tensors" {
+    let x = ti64([4u64], [10i64, 20i64, 30i64, 40i64])
+    let sl = slice_tensor(x, [1i64], [3i64], [0i64], [1i64])?
+    assert sl.i.len() == 2u64 && sl.i[0u64] == 20i64 && sl.i[1u64] == 30i64
+    let vals: Map<str, Tensor> = Map.new()
+    vals.insert("a".clone(), ti64([2u64], [1i64, 2i64]))
+    vals.insert("b".clone(), ti64([1u64], [3i64]))
+    let cins: Vec<str> = Vec.new()
+    cins.push("a".clone()); cins.push("b".clone())
+    let couts: Vec<str> = Vec.new()
+    couts.push("y".clone())
+    let node = Node { op: "Concat".clone(), name: "c".clone(), inputs: cins, outputs: couts, attrs: [] }
+    let out = concat_node(node, vals)?
+    assert out.i.len() == 3u64 && out.i[2u64] == 3i64
+}
+
+test "softmax and reduce mean" {
+    let x = tf32([1u64, 3u64], [1.0f32, 2.0f32, 3.0f32])
+    let s = softmax_f32(x, -1i64)?
+    let sum = s.f[0u64] + s.f[1u64] + s.f[2u64]
+    assert abs_f32(sum - 1.0f32) < 0.00001f32
+    assert s.f[2u64] > s.f[1u64] && s.f[1u64] > s.f[0u64]
+    let r = reduce_mean_f32(tf32([2u64, 2u64], [1.0f32, 3.0f32, 10.0f32, 20.0f32]), [-1i64], true)?
+    assert r.shape[0u64] == 2u64 && r.shape[1u64] == 1u64
+    assert r.f[0u64] == 2.0f32 && r.f[1u64] == 15.0f32
+}
+
+test "batch norm, global average pool and resize" {
+    let x = tf32([1u64, 1u64, 2u64, 2u64], [1.0f32, 2.0f32, 3.0f32, 4.0f32])
+    let sc = tf32([1u64], [1.0f32]); let bi = tf32([1u64], [0.0f32])
+    let me = tf32([1u64], [0.0f32]); let va = tf32([1u64], [1.0f32])
+    let bn = batch_norm_f32(x, sc, bi, me, va, 0.0f32)?
+    assert bn.f[3u64] == 4.0f32
+    let gp = global_avg_pool_f32(x)?
+    assert gp.f[0u64] == 2.5f32
+    let up = resize_nearest_f32(tf32([1u64, 1u64, 2u64, 2u64], [1.0f32, 2.0f32, 3.0f32, 4.0f32]), [1.0f32, 1.0f32, 2.0f32, 2.0f32])?
+    assert up.shape[2u64] == 4u64 && up.f[0u64] == 1.0f32 && up.f[1u64] == 1.0f32 && up.f[2u64] == 2.0f32
+}

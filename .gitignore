@@ -1,0 +1,7 @@
+/bloodonnx
+*.o
+*.a
+*.f32
+*.bin
+*.npy
+.DS_Store
